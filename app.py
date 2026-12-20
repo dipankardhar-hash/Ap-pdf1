@@ -49,6 +49,12 @@ with st.sidebar:
                                   help="Body, Heading 1, Heading 2… so you can restyle the whole document at once.")
         auto_grow = st.checkbox("Frames grow to fit text", True,
                                 help="Prevents overset text when InDesign substitutes a font.")
+        thread = st.checkbox("Link columns & pages (threading)", True,
+                             help="When text runs on into the next column or page, the frames are linked into one "
+                                  "story so edits flow through them, as in the original layout.")
+        tables = st.checkbox("Convert ruled tables to InDesign tables", True,
+                             help="Tables drawn with lines become real InDesign tables with merged cells, "
+                                  "cell colours and borders.")
     with st.expander("Colour & images", expanded=False):
         keep_cmyk = st.checkbox("Keep original CMYK colours", True)
         map_black = st.checkbox("Pure black text → [Black] swatch", True)
@@ -69,7 +75,7 @@ opts = ConversionOptions(page_range=page_range, rebuild_paragraphs=rebuild, auto
                          auto_grow_frames=auto_grow, preserve_cmyk=keep_cmyk, map_black=map_black,
                          keep_transparency=keep_alpha, facing_pages=facing, reference_layer=ref_layer,
                          reference_dpi=ref_dpi, image_fallback_unreadable=fallback, cmyk_profile=profile,
-                         password=password)
+                         password=password, detect_tables=tables, thread_frames=thread)
 
 # ---------------------------------------------------------------- upload
 files = st.file_uploader("Upload one or more PDF files", type=["pdf"], accept_multiple_files=True)
@@ -111,6 +117,10 @@ if not results:
     c1.markdown("**Editable text**  \nLines are rebuilt into paragraphs; headings and body get their own styles.")
     c2.markdown("**Print-ready colour**  \nCMYK colours from the PDF stay CMYK; black text uses the Black swatch.")
     c3.markdown("**Self-contained**  \nImages are embedded, so there are no missing links.")
+    c4, c5, c6 = st.columns(3)
+    c4.markdown("**Real tables**  \nRuled tables become InDesign tables with merged cells, fills and borders.")
+    c5.markdown("**Linked text**  \nColumns and pages are threaded, so edits flow through the whole story.")
+    c6.markdown("**Faithful artwork**  \nCropped photo shapes, transparency and gradients are kept.")
     st.markdown(f"<p class='credit' style='text-align:center;margin-top:40px'>{COPYRIGHT}</p>", unsafe_allow_html=True)
     st.stop()
 
@@ -148,6 +158,17 @@ m[2].metric("Paragraphs", s["paragraphs"])
 m[3].metric("Words", f"{s['words']:,}")
 m[4].metric("Styles", f"{s['paragraph_styles']} + {s['character_styles']}")
 m[5].metric("Images", s["images"])
+extras = []
+if s.get("tables"):
+    extras.append(f"🟩 {s['tables']} table(s) converted")
+if s.get("threaded_links"):
+    extras.append(f"🟧 {s['threaded_links']} frame link(s) — text flows between columns/pages")
+if s.get("clipped_images"):
+    extras.append(f"✂ {s['clipped_images']} image(s) keep their cropped shape")
+if s.get("gradients"):
+    extras.append(f"🌈 {s['gradients']} gradient(s) placed as images")
+if extras:
+    st.caption("  ·  ".join(extras))
 
 d1, d2, d3 = st.columns(3)
 d1.download_button("⬇ InDesign file (.idml)", res.idml.data, f"{res.stem}.idml",
@@ -171,7 +192,8 @@ with tab_prev:
     labels = [f"Page {p.number}" for p in pages]
     sel = st.selectbox("Page", labels, key="prev_page") if len(pages) > 1 else labels[0]
     page = pages[labels.index(sel)]
-    show_frames = st.toggle("Show text frame outlines", True)
+    show_frames = st.toggle("Show frame outlines", True,
+                            help="Blue = text frame · Orange = linked (threaded) frame · Green = table")
     c1, c2 = st.columns(2)
     with c1:
         st.caption("Original PDF")
@@ -217,8 +239,10 @@ with tab_pages:
 with tab_check:
     v = res.validation
     st.markdown(f"**{'Passed' if v['valid'] else 'Problems found'}** — {v['entries']} files in the package, "
-                f"{v['stories']} stories, {v['text_frames']} text frames, {v['images_ok']}/{v['images']} embedded "
-                f"images readable, {v['references_checked']} internal references checked.")
+                f"{v['stories']} stories ({v.get('threaded_stories', 0)} flowing through linked frames), "
+                f"{v['text_frames']} text frames, {v.get('tables', 0)} tables (grid checked), "
+                f"{v['images_ok']}/{v['images']} embedded images readable, "
+                f"{v['references_checked']} internal references checked.")
     for i in v["issues"]:
         st.error(i)
     st.caption("This checks that the package is complete and every style, colour, layer and story it refers to "
@@ -233,6 +257,8 @@ with tab_help:
    Scripts folder (**Window › Utilities › Scripts**, right-click *User* › *Reveal in Explorer/Finder*), then
    double-click it in the Scripts panel.
 5. Bengali, Hindi and other Indic text uses the **Adobe World-Ready Paragraph Composer** automatically.
+6. Linked frames: choose **View › Extras › Show Text Threads** to see how the story flows between columns and pages.
+7. Tables: click inside a converted table and use the **Table** panel or menu to edit rows, columns and cells.
 
 <p class='credit'>{APP_NAME} v{VERSION} · {COPYRIGHT}</p>
 """, unsafe_allow_html=True)
