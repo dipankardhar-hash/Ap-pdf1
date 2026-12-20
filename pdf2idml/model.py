@@ -91,6 +91,12 @@ class TextFrame:
     paragraphs: list[Paragraph] = field(default_factory=list)
     angle: float = 0.0              # degrees, clockwise in page (y-down) space
     origin: tuple = (0.0, 0.0)      # rotation pivot for angled frames
+    ends_open: bool = False         # last line runs full width mid-sentence (text continues elsewhere)
+    starts_open: bool = False       # first line continues a sentence from elsewhere
+    ends_full: bool = False         # last line runs the full width (the column is full)
+    starts_flush: bool = False      # first line has no indent (it can continue a story)
+    next_id: str = ""               # threading: frame_id of the next frame in the story
+    prev_id: str = ""
 
 
 @dataclass
@@ -121,6 +127,34 @@ class PlacedImage:
     colorspace: str = "RGB"
     z: int = 0
     is_page_image: bool = False
+    clip_subpaths: Optional[list] = None   # frame shape when the PDF clips the image (circle, rounded box…)
+    label: str = ""                        # e.g. "Gradient"
+
+
+@dataclass
+class TableCell:
+    row: int
+    col: int
+    rowspan: int = 1
+    colspan: int = 1
+    paragraphs: list[Paragraph] = field(default_factory=list)
+    fill: Optional[Color] = None
+    edges: dict = field(default_factory=dict)        # "top"/"bottom"/"left"/"right" -> stroke weight
+    stroke: Optional[Color] = None
+    insets: tuple = (2.0, 4.0, 2.0, 4.0)              # top, left, bottom, right
+    valign: str = "TopAlign"
+
+
+@dataclass
+class Table:
+    table_id: str
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    col_widths: list[float] = field(default_factory=list)
+    row_heights: list[float] = field(default_factory=list)
+    cells: list[TableCell] = field(default_factory=list)
 
 
 @dataclass
@@ -131,6 +165,7 @@ class Page:
     frames: list[TextFrame] = field(default_factory=list)
     shapes: list[Shape] = field(default_factory=list)
     images: list[PlacedImage] = field(default_factory=list)
+    tables: list[Table] = field(default_factory=list)
     reference_jpg: Optional[bytes] = None
     preview_png: Optional[bytes] = None
     char_count: int = 0

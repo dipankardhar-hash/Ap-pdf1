@@ -13,7 +13,9 @@ from PIL import Image
 
 from . import colors as colmod
 from .fonts import is_complex_script, parse_font
+from .flow import thread_frames
 from .model import Color, Document, Page, Paragraph, PlacedImage, Run, Shape, TextFrame
+from .tables import find_tables
 
 
 class PDFPasswordError(Exception):
@@ -34,6 +36,8 @@ class ParseOptions:
     password: str = ""
     max_pages: int = 300
     max_shapes_per_page: int = 4000
+    detect_tables: bool = True
+    thread_frames: bool = True
 
 
 # ---------------------------------------------------------------- helpers
@@ -285,13 +289,38 @@ class _Block:
     dir: tuple = (1.0, 0.0)
 
 
-def _frames_for_page(td: dict, page_w: float, cmap, print_mode, opts: ParseOptions, hidden, pno) -> list[TextFrame]:
+_TERMINAL = ".!?:;\"”’)।॥"
+
+
+def _inside_any(ln: _Line, rects) -> bool:
+    cx, cy = (ln.x0 + ln.x1) / 2, (ln.top + ln.bottom) / 2
+    return any(r[0] <= cx <= r[2] and r[1] <= cy <= r[3] for r in rects)
+
+
+def cell_lines(pg, rect, flags) -> list[_Line]:
+    """Horizontal text lines inside one table cell (MuPDF often runs a whole table row into one line)."""
+    return page_lines(pg.get_text("dict", clip=rect, flags=flags))
+
+
+def page_lines(td: dict) -> list[_Line]:
+    """Every horizontal text line in a text dict."""
+    out = []
+    for b in td.get("blocks", []):
+        if b.get("type") != 0:
+            continue
+        ls = [l for l in (_make_line(x) for x in b["lines"]) if l and abs(l.dir[1]) < 0.01 and l.dir[0] > 0]
+        out.extend(_merge_same_baseline(ls))
+    return out
+
+
+def _frames_for_page(td: dict, page_w: float, cmap, print_mode, opts: ParseOptions, hidden, pno,
+                     exclude=()) -> list[TextFrame]:
     blocks: list[_Block] = []
     raw: list = []
     for b in td.get("blocks", []):
         if b.get("type") != 0:
             continue
-        lines = [l for l in (_make_line(x) for x in b["lines"]) if l]
+        lines = [l for l in (_make_line(x) for x in b["lines"]) if l and not (exclude and _inside_any(l, exclude))]
         if not lines:
             continue
         # split a block when its lines change direction
@@ -349,7 +378,10 @@ def _frames_for_page(td: dict, page_w: float, cmap, print_mode, opts: ParseOptio
             size = blk.lines[0].size
             gap = blk.top - prev.bottom
             aligns_ok = {prev.align, blk.align} <= {"LeftAlign", "LeftJustified"}
-            if same_axis and aligns_ok and abs(prev.x0 - blk.x0) < 3 and ov / narrow > 0.9 \
+            # a wide heading over a narrow column keeps its own frame; a short last paragraph still joins
+            not_wider = (prev.x1 - prev.x0) <= (blk.x1 - blk.x0) * 1.05 + 2 or \
+                (len(blk.lines) <= 2 and len(prev.lines) >= 3)
+            if same_axis and aligns_ok and not_wider and abs(prev.x0 - blk.x0) < 3 and ov / narrow > 0.9 \
                     and -1 < gap < max(2.5 * size, 18):
                 prev.paras.extend(blk.paras)
                 prev.lines.extend(blk.lines)
@@ -381,9 +413,21 @@ def _frames_for_page(td: dict, page_w: float, cmap, print_mode, opts: ParseOptio
             elif blk.align == "CenterAlign":
                 x0 -= extra / 2
                 x1 += extra / 2
+            last = blk.paras[-1][1][-1]
+            last_text = blk.paras[-1][0].text.rstrip()
+            first_text = blk.paras[0][0].text.lstrip()
+            full_line = last.x1 >= blk.x1 - max(1.5 * last.size, 0.06 * w) and len(blk.lines) >= 2
+            ends_open = full_line and blk.align in ("LeftAlign", "LeftJustified") and \
+                (last_text[-1:] not in _TERMINAL or last_text.endswith("-"))
+            starts_open = blk.align in ("LeftAlign", "LeftJustified") and blk.paras[0][0].first_indent <= 1 and \
+                bool(first_text) and (first_text[0].islower() or first_text[0] in ",;:)]’”")
+            body_like = blk.align in ("LeftAlign", "LeftJustified")
             frames.append(TextFrame(frame_id=fid, x0=x0, y0=top, x1=x1, y1=blk.bottom + 2,
                                     first_baseline_offset=round(first.baseline - top, 3),
-                                    paragraphs=[p for p, _ in blk.paras]))
+                                    paragraphs=[p for p, _ in blk.paras],
+                                    ends_open=ends_open, starts_open=starts_open,
+                                    ends_full=full_line and body_like and len(blk.lines) >= 4,
+                                    starts_flush=body_like and blk.paras[0][0].first_indent <= 1))
         else:
             d = blk.dir
             perp = (-d[1], d[0])
@@ -533,25 +577,96 @@ def _extract(doc, xref: int, keep_alpha: bool) -> Optional[tuple[bytes, str, int
     return data, e, pix.width, pix.height, cs
 
 
-def _images_for_page(doc, page, bboxlog, cache: dict, opts: ParseOptions, pno) -> list[PlacedImage]:
+class _Variants:
+    """Copies of PDF pages with content removed, for rendering one kind of object on its own."""
+
+    def __init__(self, pdf_bytes: bytes, password: str = ""):
+        self.pdf_bytes, self.password = pdf_bytes, password
+        self.docs: dict = {}
+        self.done: set = set()
+
+    def page(self, kind: str, index: int):
+        if kind not in self.docs:
+            self.docs[kind] = open_pdf(self.pdf_bytes, self.password)
+        d = self.docs[kind]
+        if (kind, index) not in self.done:
+            p = d[index]
+            if p.rotation:
+                p.remove_rotation()
+            p.add_redact_annot(p.rect, fill=False)
+            if kind == "notext":        # everything except text
+                p.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                                   graphics=pymupdf.PDF_REDACT_LINE_ART_NONE, text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+            else:                       # "shade": gradients only
+                p.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_REMOVE,
+                                   graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
+                                   text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+            self.done.add((kind, index))
+        return d[index]
+
+    def close(self):
+        for d in self.docs.values():
+            d.close()
+
+
+def page_clips(ext_drawings) -> list[tuple]:
+    """Clip shapes on the page: (rect, subpaths, is_rectangle)."""
+    out = []
+    for d in ext_drawings:
+        if d.get("type") != "clip":
+            continue
+        items = d.get("items") or []
+        subs = _subpaths(items, True)
+        if not subs:
+            continue
+        r = pymupdf.Rect(d.get("scissor") or d.get("rect"))
+        is_rect = len(items) == 1 and items[0][0] == "re"
+        out.append((r, subs, is_rect))
+    return out
+
+
+def _clip_for(bbox: pymupdf.Rect, clips) -> tuple:
+    """Pick the clip shape that crops this image, if any: (frame_rect, subpaths or None)."""
+    area = bbox.width * bbox.height
+    best = None
+    for r, subs, is_rect in clips:
+        inter = r & bbox
+        if inter.is_empty:
+            continue
+        ia = inter.width * inter.height
+        if ia >= 0.97 * area or ia < 0.05 * area:
+            continue
+        if not is_rect and ia < 0.9 * (r.width * r.height):
+            continue
+        if best is None or ia < best[0]:
+            best = (ia, inter if is_rect else r, None if is_rect else subs)
+    return (best[1], best[2]) if best else (None, None)
+
+
+def _images_for_page(doc, page, index, bboxlog, cache: dict, opts: ParseOptions, pno, variants: _Variants,
+                     clips) -> list[PlacedImage]:
     out = []
     pr = page.rect
     img_log = [(i, b) for i, (kind, b) in enumerate(bboxlog) if kind == "fill-image"]
+    shade_log = [i for i, (kind, b) in enumerate(bboxlog) if kind == "fill-shade"]
     used = set()
     for n, info in enumerate(page.get_image_info(xrefs=True)):
-        bbox = pymupdf.Rect(info["bbox"])
-        if bbox.is_empty or bbox.width < 1 or bbox.height < 1 or not bbox.intersects(pr):
+        bbox = pymupdf.Rect(info["bbox"]) & pr
+        if bbox.is_empty or bbox.width < 1 or bbox.height < 1:
             continue
         xref = info.get("xref", 0)
-        z = 10 ** 6 + n
+        z, kind = 10 ** 6 + n, "image"
         for i, b in img_log:
-            if i not in used and abs(b[0] - bbox.x0) < 1 and abs(b[1] - bbox.y0) < 1 \
-                    and abs(b[2] - bbox.x1) < 1 and abs(b[3] - bbox.y1) < 1:
+            if i not in used and abs(b[0] - info["bbox"][0]) < 1 and abs(b[1] - info["bbox"][1]) < 1 \
+                    and abs(b[2] - info["bbox"][2]) < 1 and abs(b[3] - info["bbox"][3]) < 1:
                 used.add(i)
                 z = i
                 break
+        else:
+            if not xref and shade_log:
+                z, kind = shade_log.pop(0), "shade"
         got = None
-        if xref:
+        if xref and kind == "image":
             if xref in cache:
                 got = cache[xref]
             else:
@@ -561,21 +676,36 @@ def _images_for_page(doc, page, bboxlog, cache: dict, opts: ParseOptions, pno) -
                     got = None
                 cache[xref] = got
         transform = tuple(info["transform"])
-        if got is None:
-            # inline image or an image we cannot decode: render its area instead
-            clip = bbox & pr
-            pix = page.get_pixmap(clip=clip, dpi=200)
-            data, ext = pix.tobytes("png"), "png"
-            pw, ph, cs = pix.width, pix.height, "RGB"
-            transform = (clip.width, 0, 0, clip.height, clip.x0, clip.y0)
-            bbox = clip
-            nat_w, nat_h = pw * 72 / 200, ph * 72 / 200
+        label = ""
+        clip_subs = None
+        if kind == "shade":
+            # a gradient: render it alone, on a transparent background
+            dpi = 150 if bbox.width * bbox.height > 0.4 * pr.width * pr.height else 200
+            pix = variants.page("shade", index).get_pixmap(clip=bbox, dpi=dpi, alpha=True)
+            if pix.alpha and not any(pix.samples[3::4][::97]):
+                continue                      # nothing visible
+            pix.set_dpi(72, 72)
+            data, ext, pw, ph, cs = pix.tobytes("png"), "png", pix.width, pix.height, "RGB"
+            transform = (bbox.width, 0, 0, bbox.height, bbox.x0, bbox.y0)
+            nat_w, nat_h = float(pw), float(ph)
+            label = "Gradient"
+        elif got is None:
+            # inline image or one we cannot decode: render its area without the text on top
+            pix = variants.page("notext", index).get_pixmap(clip=bbox, dpi=200)
+            pix.set_dpi(72, 72)
+            data, ext, pw, ph, cs = pix.tobytes("png"), "png", pix.width, pix.height, "RGB"
+            transform = (bbox.width, 0, 0, bbox.height, bbox.x0, bbox.y0)
+            nat_w, nat_h = float(pw), float(ph)
         else:
             data, ext, pw, ph, cs = got
             nat_w, nat_h = _native_size(data, pw, ph) if ext != "psd" else (float(pw), float(ph))
+            frame, clip_subs = _clip_for(pymupdf.Rect(info["bbox"]), clips)
+            if frame is not None:
+                bbox = frame & pr
         out.append(PlacedImage(image_id=f"p{pno}_img{n + 1}", bbox=(bbox.x0, bbox.y0, bbox.x1, bbox.y1),
                                transform=transform, data=data, ext=ext, px_w=pw, px_h=ph,
-                               native_w=nat_w, native_h=nat_h, colorspace=cs, z=z))
+                               native_w=nat_w, native_h=nat_h, colorspace=cs, z=z,
+                               clip_subpaths=clip_subs, label=label))
     return out
 
 
@@ -623,6 +753,7 @@ def parse_pdf(pdf_bytes: bytes, filename: str, opts: Optional[ParseOptions] = No
 
     flags = (pymupdf.TEXT_PRESERVE_WHITESPACE | pymupdf.TEXT_MEDIABOX_CLIP)
     img_cache: dict = {}
+    variants = _Variants(pdf_bytes, opts.password)
     for k, i in enumerate(indices):
         if progress:
             progress(k, len(indices), f"Reading page {i + 1}")
@@ -679,18 +810,29 @@ def parse_pdf(pdf_bytes: bytes, filename: str, opts: Optional[ParseOptions] = No
         else:
             if unreadable:
                 page.notes.append(f"{bad} of {chars} characters have no Unicode mapping and will show as boxes.")
-            page.frames = _frames_for_page(td, page.width, cm, result.print_mode, opts, hidden if hidden_boxes else None, pno)
             try:
-                drawings = pg.get_drawings()
+                ext = pg.get_drawings(extended=True)
             except Exception:
-                drawings = []
+                ext = []
+            drawings = [d for d in ext if d.get("type") in ("f", "s", "fs")]
             page.shapes, capped = _shapes_for_page(drawings, cm, result.print_mode, opts, pno)
             if capped:
                 page.notes.append(f"Only the first {opts.max_shapes_per_page} vector shapes were kept "
                                   "(the page has more); see the reference layer for the rest.")
-            page.images = _images_for_page(doc, pg, bboxlog, img_cache, opts, pno)
-            if any(kind == "fill-shade" for kind, _ in bboxlog):
-                page.notes.append("Gradients on this page are not converted; check against the reference layer.")
+            hid = hidden if hidden_boxes else None
+            exclude = []
+            if opts.detect_tables:
+                def build(lines, align, cm=cm, hid=hid):
+                    return _paragraphs_from_lines(lines, align, True, cm, result.print_mode, opts.map_black, hid)
+                page.tables, exclude, consumed = find_tables(
+                    pg, lambda r, pg=pg: cell_lines(pg, r, flags), page.shapes, build, pno)
+                if consumed:
+                    page.shapes = [s_ for s_ in page.shapes if s_.shape_id not in consumed]
+            page.frames = _frames_for_page(td, page.width, cm, result.print_mode, opts, hid, pno, exclude)
+            page.images = _images_for_page(doc, pg, i, bboxlog, img_cache, opts, pno, variants, page_clips(ext))
+            shades = sum(1 for im in page.images if im.label == "Gradient")
+            if shades:
+                page.notes.append(f"{shades} gradient area(s) placed as high-resolution images (not editable gradients).")
             img_area = sum((im.bbox[2] - im.bbox[0]) * (im.bbox[3] - im.bbox[1]) for im in page.images)
             if chars < 20 and img_area > 0.6 * page.width * page.height:
                 page.scanned = True
@@ -703,4 +845,8 @@ def parse_pdf(pdf_bytes: bytes, filename: str, opts: Optional[ParseOptions] = No
             page.reference_jpg = pix.tobytes("jpeg", jpg_quality=70)
         result.pages.append(page)
     doc.close()
+    variants.close()
+    if opts.thread_frames:
+        links = thread_frames(result)
+        result.metadata["threaded_links"] = links
     return result

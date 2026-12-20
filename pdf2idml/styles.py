@@ -53,6 +53,7 @@ def _safe(name: str) -> str:
 
 def build_styles(doc: Document, auto_styles: bool = True) -> Stylesheet:
     paras: list[Paragraph] = [p for pg in doc.pages for f in pg.frames for p in f.paragraphs]
+    paras += [p for pg in doc.pages for tb in pg.tables for c in tb.cells for p in c.paragraphs]
     sheet = Stylesheet()
     if not paras:
         return sheet

@@ -1,6 +1,6 @@
 """Product name, version and author credit used across the app, scripts and manual."""
 APP_NAME = "PDF → InDesign Studio"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 AUTHOR = "Dipankar Dhar"
 YEAR = "2026"
 CREDIT = f"Developed by {AUTHOR}"

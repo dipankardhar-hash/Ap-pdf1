@@ -12,7 +12,8 @@ from xml.sax.saxutils import escape, quoteattr
 from PIL import Image
 
 from .parser import _native_size as native_size
-from .model import Color, Document, Page, Paragraph, PlacedImage, Run, Shape, TextFrame
+from .flow import chains, story_paragraphs
+from .model import Color, Document, Page, Paragraph, PlacedImage, Run, Shape, Table, TextFrame
 from .styles import Stylesheet
 
 DOM = "18.0"
@@ -287,10 +288,13 @@ def _image_xml(im: PlacedImage, ids: _Ids, tx, ty, layer: str, locked: bool = Fa
     b64 = base64.b64encode(im.data).decode("ascii")
     fname = f"{im.image_id}.{im.ext}"
     lock = ' Locked="true"' if locked else ""
-    return (f'    <Rectangle Self="{ids()}" ContentType="GraphicType" StoryTitle="$ID/" ItemLayer="{layer}" '
-            f'Visible="true" Name="$ID/" AppliedObjectStyle="ObjectStyle/$ID/[None]" FillColor="Swatch/None" '
+    tag = "Polygon" if im.clip_subpaths else "Rectangle"
+    path = _path_xml(im.clip_subpaths if im.clip_subpaths else _rect_sub(x0, y0, x1, y1))
+    name = a(im.label) if im.label else '"$ID/"'
+    return (f'    <{tag} Self="{ids()}" ContentType="GraphicType" StoryTitle="$ID/" ItemLayer="{layer}" '
+            f'Visible="true" Name={name} AppliedObjectStyle="ObjectStyle/$ID/[None]" FillColor="Swatch/None" '
             f'StrokeColor="Swatch/None" StrokeWeight="0" ItemTransform="1 0 0 1 {f(tx)} {f(ty)}"{lock}>\n'
-            f'{_path_xml(_rect_sub(x0, y0, x1, y1))}\n'
+            f'{path}\n'
             f'      <Image Self="{ids()}" ItemTransform="{itf}">\n'
             f'        <Properties>\n'
             f'          <GraphicBounds Left="0" Top="0" Right="{f(gw)}" Bottom="{f(gh)}"/>\n'
@@ -298,10 +302,11 @@ def _image_xml(im: PlacedImage, ids: _Ids, tx, ty, layer: str, locked: bool = Fa
             f'        </Properties>\n'
             f'        <Link Self="{ids()}" LinkResourceURI={a("file:" + fname)} StoredState="Embedded"/>\n'
             f'      </Image>\n'
-            f'    </Rectangle>')
+            f'    </{tag}>')
 
 
-def _frame_xml(fr: TextFrame, story_id: str, ids: _Ids, tx, ty, auto_grow: bool) -> str:
+def _frame_xml(fr: TextFrame, story_id: str, self_id: str, tx, ty, auto_grow: bool,
+               prev_id: str = "n", next_id: str = "n", baseline: str = "FixedHeight") -> str:
     if fr.angle:
         rad = math.radians(fr.angle)
         c, s_ = math.cos(rad), math.sin(rad)
@@ -312,13 +317,13 @@ def _frame_xml(fr: TextFrame, story_id: str, ids: _Ids, tx, ty, auto_grow: bool)
         grow = "HeightOnly" if auto_grow else "Off"
     sizing = (f'AutoSizingType="{grow}" AutoSizingReferencePoint="TopCenterPoint" '
               f'UseMinimumHeightForAutoSizing="false" MinimumHeightForAutoSizing="0" UseNoLineBreaksForAutoSizing="false"')
-    return (f'    <TextFrame Self="{ids()}" ParentStory="{story_id}" PreviousTextFrame="n" NextTextFrame="n" '
+    return (f'    <TextFrame Self="{self_id}" ParentStory="{story_id}" PreviousTextFrame="{prev_id}" NextTextFrame="{next_id}" '
             f'ContentType="TextType" StoryTitle="$ID/" ItemLayer="{LAYER_TEXT}" Visible="true" Name="$ID/" '
             f'AppliedObjectStyle="ObjectStyle/$ID/[None]" FillColor="Swatch/None" StrokeColor="Swatch/None" '
             f'StrokeWeight="0" ItemTransform="{itf}">\n'
             f'{_path_xml(_rect_sub(fr.x0, fr.y0, fr.x1, fr.y1))}\n'
             f'      <TextFramePreference TextColumnCount="1" TextColumnGutter="12" '
-            f'FirstBaselineOffset="FixedHeight" MinimumFirstBaselineOffset="{f(max(0.0, fr.first_baseline_offset))}" '
+            f'FirstBaselineOffset="{baseline}" MinimumFirstBaselineOffset="{f(max(0.0, fr.first_baseline_offset))}" '
             f'VerticalJustification="TopAlign" IgnoreWrap="false" {sizing}>\n'
             f'        <Properties>\n          <InsetSpacing type="list">'
             f'<ListItem type="unit">0</ListItem><ListItem type="unit">0</ListItem>'
@@ -329,10 +334,10 @@ def _frame_xml(fr: TextFrame, story_id: str, ids: _Ids, tx, ty, auto_grow: bool)
 
 # ------------------------------------------------------------------ stories
 
-def _story_xml(story_id: str, fr: TextFrame, sheet: Stylesheet, sw: _Swatches) -> str:
+def _paras_xml(paragraphs, sheet: Stylesheet, sw: _Swatches) -> str:
     out = []
-    n = len(fr.paragraphs)
-    for i, p in enumerate(fr.paragraphs):
+    n = len(paragraphs)
+    for i, p in enumerate(paragraphs):
         ps = sheet.by_id.get(p.style_id)
         pattrs = [f'AppliedParagraphStyle={a(p.style_id or "ParagraphStyle/$ID/NormalParagraphStyle")}']
         if ps is None or p.align != ps.align:
@@ -374,7 +379,12 @@ def _story_xml(story_id: str, fr: TextFrame, sheet: Stylesheet, sw: _Swatches) -
             out.append(f'      <CharacterStyleRange {" ".join(cattrs)}>{prop_xml}\n'
                        f'        <Content>{t(r.text)}</Content>{br}\n      </CharacterStyleRange>')
         out.append('    </ParagraphStyleRange>')
-    body = "\n".join(out)
+    return "\n".join(out)
+
+
+def _story_xml(story_id: str, paragraphs, sheet: Stylesheet, sw: _Swatches, body: str | None = None) -> str:
+    if body is None:
+        body = _paras_xml(paragraphs, sheet, sw)
     return f"""{HDR}<idPkg:Story {NS} DOMVersion="{DOM}">
   <Story Self="{story_id}" AppliedTOCStyle="n" UserText="true" IsEndnoteStory="false" TrackChanges="false" StoryTitle="$ID/" AppliedNamedGrid="n">
     <StoryPreference OpticalMarginAlignment="false" OpticalMarginSize="12" FrameType="TextFrameType" StoryOrientation="Horizontal" StoryDirection="LeftToRightDirection"/>
@@ -383,6 +393,50 @@ def _story_xml(story_id: str, fr: TextFrame, sheet: Stylesheet, sw: _Swatches) -
   </Story>
 </idPkg:Story>
 """
+
+
+def _table_story_body(tb: Table, sheet: Stylesheet, sw: _Swatches) -> str:
+    nrows, ncols = len(tb.row_heights), len(tb.col_widths)
+    rows = "\n".join(f'        <Row Self="{tb.table_id}Row{i}" Name="{i}" SingleRowHeight="{f(h)}" '
+                     f'MinimumHeight="{f(h)}" AutoGrow="true"/>' for i, h in enumerate(tb.row_heights))
+    cols = "\n".join(f'        <Column Self="{tb.table_id}Col{i}" Name="{i}" SingleColumnWidth="{f(w)}"/>'
+                     for i, w in enumerate(tb.col_widths))
+    cells = []
+    outer = {"top": 0.0, "bottom": 0.0, "left": 0.0, "right": 0.0}
+    for c in tb.cells:
+        stroke = sw.ref(c.stroke) if c.stroke is not None else "Color/Black"
+        ti, li, bi, ri = c.insets
+        edge = []
+        for side, key in (("Top", "top"), ("Left", "left"), ("Bottom", "bottom"), ("Right", "right")):
+            w = c.edges.get(key, 0.0)
+            edge.append(f'{side}EdgeStrokeWeight="{f(w)}" {side}EdgeStrokeColor={a(stroke)} '
+                        f'{side}EdgeStrokeType="StrokeStyle/$ID/Solid"')
+        if c.row == 0:
+            outer["top"] = max(outer["top"], c.edges.get("top", 0))
+        if c.row + c.rowspan == nrows:
+            outer["bottom"] = max(outer["bottom"], c.edges.get("bottom", 0))
+        if c.col == 0:
+            outer["left"] = max(outer["left"], c.edges.get("left", 0))
+        if c.col + c.colspan == ncols:
+            outer["right"] = max(outer["right"], c.edges.get("right", 0))
+        content = _paras_xml(c.paragraphs, sheet, sw) if c.paragraphs else (
+            '    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/$ID/NormalParagraphStyle">\n'
+            '      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]"/>\n'
+            '    </ParagraphStyleRange>')
+        cells.append(f'        <Cell Self="{tb.table_id}c{c.col}r{c.row}" Name="{c.col}:{c.row}" RowSpan="{c.rowspan}" '
+                     f'ColumnSpan="{c.colspan}" AppliedCellStyle="CellStyle/$ID/[None]" AppliedCellStylePriority="0" '
+                     f'FillColor={a(sw.ref(c.fill))}{" FillTint=\"100\"" if c.fill is not None else ""} TopInset="{f(ti)}" LeftInset="{f(li)}" BottomInset="{f(bi)}" '
+                     f'RightInset="{f(ri)}" VerticalJustification="{c.valign}" {" ".join(edge)}>\n'
+                     f'{content}\n        </Cell>')
+    border = " ".join(f'{side}BorderStrokeWeight="{f(outer[key])}"'
+                      for side, key in (("Top", "top"), ("Left", "left"), ("Bottom", "bottom"), ("Right", "right")))
+    return (f'    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/$ID/NormalParagraphStyle">\n'
+            f'      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">\n'
+            f'        <Table Self="{tb.table_id}" HeaderRowCount="0" FooterRowCount="0" BodyRowCount="{nrows}" '
+            f'ColumnCount="{ncols}" AppliedTableStyle="TableStyle/$ID/[Basic Table]" '
+            f'TableDirection="LeftToRightDirection" {border}>\n'
+            f'{rows}\n{cols}\n' + "\n".join(cells) + '\n        </Table>\n'
+            f'      </CharacterStyleRange>\n    </ParagraphStyleRange>')
 
 
 def _designmap_xml(doc: Document, opts: IDMLOptions, story_ids, spread_files, story_files, sections) -> str:
@@ -458,6 +512,17 @@ def build_idml(doc: Document, sheet: Stylesheet, opts: IDMLOptions | None = None
     for ps in sheet.paragraph:
         sw.ref(ps.color)
 
+    # stories: one per chain of linked frames
+    fmap, story_first, chain_paras = {}, {}, {}
+    for ch in chains(doc):
+        story_id = f"u_st_{ch[0].frame_id}"
+        story_first[story_id] = f"u_tf_{ch[0].frame_id}"
+        chain_paras[story_id] = story_paragraphs(ch) if len(ch) > 1 else ch[0].paragraphs
+        for k, fr in enumerate(ch):
+            fmap[fr.frame_id] = (story_id, f"u_tf_{fr.frame_id}",
+                                 f"u_tf_{ch[k - 1].frame_id}" if k else "n",
+                                 f"u_tf_{ch[k + 1].frame_id}" if k + 1 < len(ch) else "n",
+                                 k + 1 == len(ch))
     stories: list[tuple[str, str]] = []      # (story id, xml)
     spread_xml: list[tuple[str, str]] = []   # (file name, xml)
     page_ids = []
@@ -487,12 +552,17 @@ def build_idml(doc: Document, sheet: Stylesheet, opts: IDMLOptions | None = None
                     items_art.append(_image_xml(obj, ids, tx, ty, LAYER_ART))
                     n_images += 1
             for fr in p.frames:
-                story_id = ids("u_st")
-                for para in fr.paragraphs:
-                    for r in para.runs:
-                        sw.ref(r.color)
-                stories.append((story_id, _story_xml(story_id, fr, sheet, sw)))
-                items_text.append(_frame_xml(fr, story_id, ids, tx, ty, opts.auto_grow_frames))
+                story_id, self_id, prev_id, next_id, last = fmap[fr.frame_id]
+                if self_id == story_first[story_id]:
+                    stories.append((story_id, _story_xml(story_id, chain_paras[story_id], sheet, sw)))
+                items_text.append(_frame_xml(fr, story_id, self_id, tx, ty, opts.auto_grow_frames and last,
+                                             prev_id, next_id))
+            for tb in p.tables:
+                story_id = f"u_st_{tb.table_id}"
+                stories.append((story_id, _story_xml(story_id, [], sheet, sw, _table_story_body(tb, sheet, sw))))
+                tf = TextFrame(frame_id=tb.table_id, x0=tb.x0, y0=tb.y0, x1=tb.x1, y1=tb.y1, first_baseline_offset=0)
+                items_text.append(_frame_xml(tf, story_id, f"u_tf_{tb.table_id}", tx, ty, opts.auto_grow_frames,
+                                             baseline="AscentOffset"))
         binding = 1 if (opts.facing_pages and len(spread) == 2) else 0
         body = "\n".join(parts + items_ref + items_art + items_text)
         spread_xml.append((f"Spreads/Spread_{sid}.xml", f"""{HDR}<idPkg:Spread {NS} DOMVersion="{DOM}">

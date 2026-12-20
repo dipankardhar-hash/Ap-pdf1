@@ -39,6 +39,8 @@ class ConversionOptions:
     cmyk_profile: str = "Coated FOGRA39 (ISO 12647-2:2004)"
     password: str = ""
     max_pages: int = 300
+    detect_tables: bool = True
+    thread_frames: bool = True
 
 
 @dataclass
@@ -59,9 +61,12 @@ class ConversionResult:
 def _stats(doc: Document, sheet: Stylesheet, built: BuiltIDML) -> dict:
     fonts = Counter()
     colours = set()
-    words = paras = frames = shapes = images = 0
+    words = paras = frames = shapes = images = tables = clipped = gradients = 0
     for pg in doc.pages:
         frames += len(pg.frames)
+        tables += len(pg.tables)
+        clipped += sum(1 for im in pg.images if im.clip_subpaths)
+        gradients += sum(1 for im in pg.images if im.label == "Gradient")
         shapes += len(pg.shapes)
         images += len(pg.images)
         for s in pg.shapes:
@@ -85,6 +90,10 @@ def _stats(doc: Document, sheet: Stylesheet, built: BuiltIDML) -> dict:
         "character_styles": len(sheet.character),
         "shapes": shapes,
         "images": images,
+        "tables": tables,
+        "threaded_links": int(doc.metadata.get("threaded_links", 0)),
+        "clipped_images": clipped,
+        "gradients": gradients,
         "colours_cmyk": sum(1 for c in colours if c.space == "CMYK"),
         "colours_rgb": sum(1 for c in colours if c.space == "RGB"),
         "print_mode": doc.print_mode,
@@ -102,7 +111,8 @@ def convert_pdf(pdf_bytes: bytes, filename: str, opts: ConversionOptions | None 
                          keep_transparency=opts.keep_transparency, reference_layer=opts.reference_layer,
                          reference_dpi=opts.reference_dpi,
                          image_fallback_unreadable=opts.image_fallback_unreadable,
-                         password=opts.password, max_pages=opts.max_pages)
+                         password=opts.password, max_pages=opts.max_pages,
+                         detect_tables=opts.detect_tables, thread_frames=opts.thread_frames)
     doc = parse_pdf(pdf_bytes, filename, popts, progress=progress)
     if progress:
         progress(1, 1, "Building styles and the IDML package")
